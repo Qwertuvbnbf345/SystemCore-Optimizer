@@ -2,9 +2,13 @@
 name: Build SystemCore Optimizer
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -19,14 +23,22 @@ jobs:
         with:
           arch: x64
 
+      - name: Check source
+        shell: pwsh
+        run: |
+          if (!(Test-Path "main.cpp")) {
+            throw "main.cpp not found in repository root"
+          }
+
       - name: Compile
         shell: cmd
         run: |
           if not exist build mkdir build
-       cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build\SystemCoreOptimizer.exe User32.lib Gdi32.lib Psapi.lib
+          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build\SystemCoreOptimizer.exe User32.lib Gdi32.lib Psapi.lib
 
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
           name: SystemCore-Optimizer-Windows
           path: build/SystemCoreOptimizer.exe
+          if-no-files-found: error
