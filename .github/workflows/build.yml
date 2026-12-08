@@ -26,7 +26,7 @@ jobs:
       - name: Check source
         shell: pwsh
         run: |
-          if (!(Test-Path "main.cpp")) {
+         if (!(Test-Path "src/main.cpp")) {
             throw "main.cpp not found in repository root"
           }
 
@@ -34,7 +34,7 @@ jobs:
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build\SystemCoreOptimizer.exe User32.lib Gdi32.lib Psapi.lib
+          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build\SystemCoreOptimizer.exe User32.lib Gdi32.lib Psapi.lib
 
       - name: Upload EXE
         uses: actions/upload-artifact@v4
