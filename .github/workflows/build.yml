@@ -26,19 +26,19 @@ jobs:
       - name: Check source
         shell: pwsh
         run: |
-         if (!(Test-Path "src/main.cpp")) {
-            throw "main.cpp not found in repository root"
+          if (!(Test-Path "src/main.cpp")) {
+            throw "src/main.cpp not found"
           }
 
       - name: Compile
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build\SystemCoreOptimizer.exe User32.lib Gdi32.lib Psapi.lib
+          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build\SystemCoreOptimizer.exe User32.lib Gdi32.lib Psapi.lib Advapi32.lib Shell32.lib Comctl32.lib
 
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
-          name: SystemCore-Optimizer-Windows
+          name: SystemCore-Optimizer-v0.2
           path: build/SystemCoreOptimizer.exe
           if-no-files-found: error
