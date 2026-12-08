@@ -22,6 +22,7 @@ namespace fs = std::filesystem;
 enum {
     NAV_DASH = 101,
     NAV_APPS,
+    BTN_REFRESH_SERVICES = 207,
     NAV_SERVICES,
     NAV_CLEANER,
 
@@ -994,7 +995,7 @@ void CreateUI() {
         AddControl(
             L"BUTTON", L"Refresh services",
             BS_PUSHBUTTON,
-            630, 390, 180, 38, BTN_REFRESH
+            630, 390, 180, 38, BTN_REFRESH_SERVICES
         )
     );
 
@@ -1033,8 +1034,55 @@ void CreateUI() {
         )
     );
 
-    ShowPage(NAV_DASH);
-    InitializeLists();
+    
+void ShowPage(int page) {
+    ShowPageControls();
+
+    auto show = [](int id) {
+        ShowWindow(GetDlgItem(mainWindow, id), SW_SHOW);
+    };
+
+    if (page == NAV_DASH) {
+        show(NAV_DASH);
+        ShowWindow(statsBox, SW_SHOW);
+        ShowWindow(logBox, SW_SHOW);
+        show(BTN_REFRESH);
+        UpdateDashboard();
+    }
+
+    if (page == NAV_APPS) {
+        ShowWindow(appList, SW_SHOW);
+        ShowWindow(appInfo, SW_SHOW);
+        show(BTN_REMOVE);
+
+        SetWindowTextW(
+            appInfo,
+            L"Select an application and press Remove.\r\n"
+            L"Removal affects the current Windows user.\r\n"
+            L"Edge is protected."
+        );
+    }
+
+    if (page == NAV_SERVICES) {
+        ShowWindow(serviceList, SW_SHOW);
+        ShowWindow(serviceInfo, SW_SHOW);
+
+        show(BTN_DISABLE);
+        show(BTN_RESTORE);
+        show(BTN_REFRESH_SERVICES);
+
+        RefreshServices();
+    }
+
+    if (page == NAV_CLEANER) {
+        ShowWindow(cleanInfo, SW_SHOW);
+        ShowWindow(cleanLog, SW_SHOW);
+
+        show(BTN_SCAN);
+        show(BTN_CLEAN);
+    }
+}
+
 }
 
 LRESULT CALLBACK WindowProc(
@@ -1056,6 +1104,9 @@ LRESULT CALLBACK WindowProc(
         return 0;
 
     case WM_COMMAND:
+        case BTN_REFRESH_SERVICES:
+            RefreshServices();
+            return 0;
         switch (LOWORD(wp)) {
 
         case NAV_DASH:
