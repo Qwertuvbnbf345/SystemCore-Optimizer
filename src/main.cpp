@@ -1,1207 +1,337 @@
-
-#define UNICODE
-#define _UNICODE
-
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
+#include <psapi.h>
 #include <shellapi.h>
-#include <filesystem>
+#include <shlobj.h>
+#include <tlhelp32.h>
 #include <string>
-#include <sstream>
-#include <fstream>
 #include <vector>
-#include <chrono>
+#include <sstream>
 #include <iomanip>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <ctime>
+#include <chrono>
 
 #pragma comment(lib, "Comctl32.lib")
-#pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Psapi.lib")
 #pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "Advapi32.lib")
 
 namespace fs = std::filesystem;
 
-enum {
-    NAV_DASH = 101,
-    NAV_APPS,
-    BTN_REFRESH_SERVICES = 207,
-    NAV_SERVICES,
-    NAV_CLEANER,
+static const wchar_t* APP_TITLE = L"SystemCore Optimizer";
+enum { ID_NAV_DASH=100, ID_NAV_APPS, ID_NAV_SERVICES, ID_NAV_CLEANER,
+       ID_REFRESH=200, ID_SCAN, ID_CLEAN, ID_SERVICE_MANUAL, ID_SERVICE_RESTORE,
+       ID_OPEN_SETTINGS, ID_LOG=300, ID_LIST=301, ID_STATS=302, ID_INFO=303 };
 
-    BTN_REFRESH = 201,
-    BTN_REMOVE,
-    BTN_DISABLE,
-    BTN_RESTORE,
-    BTN_SCAN,
-    BTN_CLEAN
-};
+HWND g_main=nullptr, g_list=nullptr, g_log=nullptr, g_stats=nullptr, g_info=nullptr;
+HWND g_buttons[8]{};
+HFONT g_font=nullptr, g_bold=nullptr;
+int g_page=0;
+ULONGLONG g_lastIdle=0, g_lastKernel=0, g_lastUser=0;
+double g_cpu=0.0;
+std::wstring g_logText;
+std::vector<std::wstring> g_serviceNames;
 
-struct AppItem {
-    const wchar_t* name;
-    const wchar_t* package;
-    const wchar_t* description;
-    bool protectedApp;
-};
+const COLORREF BG = RGB(20,23,29);
+const COLORREF PANEL = RGB(29,34,43);
+const COLORREF TEXT = RGB(229,234,242);
+const COLORREF MUTED = RGB(155,165,180);
+const COLORREF ACCENT = RGB(70,135,230);
 
-struct ServiceItem {
-    const wchar_t* name;
-    const wchar_t* description;
-};
-
-const AppItem apps[] = {
-    {L"Xbox App", L"Microsoft.GamingApp",
-     L"Xbox application", false},
-
-    {L"Xbox Game Bar", L"Microsoft.XboxGamingOverlay",
-     L"Game overlay and capture", false},
-
-    {L"Xbox Identity Provider",
-     L"Microsoft.XboxIdentityProvider",
-     L"Xbox account integration", false},
-
-    {L"Xbox TCUI", L"Microsoft.Xbox.TCUI",
-     L"Xbox interface components", false},
-
-    {L"Microsoft Clipchamp", L"Clipchamp.Clipchamp",
-     L"Video editor", false},
-
-    {L"Microsoft Solitaire",
-     L"Microsoft.MicrosoftSolitaireCollection",
-     L"Card games", false},
-
-    {L"Microsoft News", L"Microsoft.BingNews",
-     L"News application", false},
-
-    {L"Microsoft Copilot", L"Microsoft.Copilot",
-     L"AI assistant", false},
-
-    {L"Phone Link", L"Microsoft.YourPhone",
-     L"Phone integration", false},
-
-    {L"Movies & TV", L"Microsoft.ZuneVideo",
-     L"Media player application", false},
-
-    {L"Groove Music", L"Microsoft.ZuneMusic",
-     L"Music application", false},
-
-    {L"Microsoft Store", L"Microsoft.WindowsStore",
-     L"App store. Removing it affects Store installations and updates.",
-     false},
-
-    {L"Microsoft Edge", L"",
-     L"Protected system browser. Removal is blocked.",
-     true}
-};
-
-const ServiceItem services[] = {
-    {L"XblAuthManager",
-     L"Xbox Live authentication"},
-
-    {L"XblGameSave",
-     L"Xbox Live game save synchronization"},
-
-    {L"XboxNetApiSvc",
-     L"Xbox Live networking"},
-
-    {L"XboxGipSvc",
-     L"Xbox accessory management"}
-};
-
-HWND mainWindow = nullptr;
-HWND statsBox = nullptr;
-HWND logBox = nullptr;
-
-HWND appList = nullptr;
-HWND appInfo = nullptr;
-
-HWND serviceList = nullptr;
-HWND serviceInfo = nullptr;
-
-HWND cleanInfo = nullptr;
-HWND cleanLog = nullptr;
-
-HWND pageControls[16]{};
-int pageControlCount = 0;
-
-double cpuUsage = 0.0;
-ULONGLONG oldIdle = 0;
-ULONGLONG oldTotal = 0;
-bool firstCPU = true;
-
-std::wstring backupPath;
-
-HWND AddControl(
-    const wchar_t* cls,
-    const wchar_t* text,
-    DWORD style,
-    int x, int y, int w, int h,
-    int id = 0
-) {
-    return CreateWindowExW(
-        0, cls, text,
-        WS_CHILD | WS_VISIBLE | style,
-        x, y, w, h,
-        mainWindow,
-        id ? (HMENU)(INT_PTR)id : nullptr,
-        GetModuleHandleW(nullptr),
-        nullptr
-    );
+void Log(const std::wstring& s) {
+    SYSTEMTIME t{}; GetLocalTime(&t);
+    wchar_t stamp[32];
+    swprintf_s(stamp, L"[%02u:%02u:%02u] ", t.wHour,t.wMinute,t.wSecond);
+    g_logText += stamp; g_logText += s; g_logText += L"\r\n";
+    if (g_log) SetWindowTextW(g_log, g_logText.c_str());
 }
 
-void AddPageControl(HWND h) {
-    if (pageControlCount < 16)
-        pageControls[pageControlCount++] = h;
+void SetFont(HWND h, HFONT f=nullptr) { if(h) SendMessageW(h, WM_SETFONT, (WPARAM)(f?f:g_font), TRUE); }
+
+HWND MakeControl(DWORD ex, const wchar_t* cls, const wchar_t* text, DWORD style,
+                 int x,int y,int w,int h,int id) {
+    HWND c=CreateWindowExW(ex,cls,text,style,x,y,w,h,g_main,(HMENU)(INT_PTR)id,
+                           GetModuleHandleW(nullptr),nullptr);
+    SetFont(c); return c;
 }
 
-void ShowPageControls() {
-    for (int i = 0; i < pageControlCount; i++)
-        ShowWindow(pageControls[i], SW_HIDE);
+void AddColumn(HWND list, int i, const wchar_t* name, int width) {
+    LVCOLUMNW c{}; c.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_SUBITEM;
+    c.pszText=(LPWSTR)name; c.cx=width; c.iSubItem=i;
+    ListView_InsertColumn(list,i,&c);
+}
+void AddRow(HWND list, int row, const std::wstring& a, const std::wstring& b=L"",
+            const std::wstring& c=L"") {
+    LVITEMW it{}; it.mask=LVIF_TEXT; it.iItem=row; it.iSubItem=0;
+    it.pszText=(LPWSTR)a.c_str(); ListView_InsertItem(list,&it);
+    if(!b.empty()) ListView_SetItemText(list,row,1,(LPWSTR)b.c_str());
+    if(!c.empty()) ListView_SetItemText(list,row,2,(LPWSTR)c.c_str());
 }
 
-ULONGLONG FT(FILETIME f) {
-    ULARGE_INTEGER v{};
-    v.LowPart = f.dwLowDateTime;
-    v.HighPart = f.dwHighDateTime;
-    return v.QuadPart;
-}
-
-double GetCPU() {
-    FILETIME idle, kernel, user;
-
-    if (!GetSystemTimes(&idle, &kernel, &user))
-        return 0;
-
-    ULONGLONG i = FT(idle);
-    ULONGLONG t = FT(kernel) + FT(user);
-
-    if (firstCPU) {
-        oldIdle = i;
-        oldTotal = t;
-        firstCPU = false;
-        return 0;
-    }
-
-    ULONGLONG di = i - oldIdle;
-    ULONGLONG dt = t - oldTotal;
-
-    oldIdle = i;
-    oldTotal = t;
-
-    if (!dt) return 0;
-
-    return 100.0 * (1.0 - (double)di / dt);
-}
-
-std::wstring GetDashboard() {
-    MEMORYSTATUSEX m{};
-    m.dwLength = sizeof(m);
-
-    GlobalMemoryStatusEx(&m);
-
-    ULARGE_INTEGER freeSpace{}, totalSpace{};
-
-    GetDiskFreeSpaceExW(
-        L"C:\\", &freeSpace, &totalSpace, nullptr
-    );
-
-    std::wstringstream ss;
-    ss << std::fixed << std::setprecision(1);
-
-    ss << L"SYSTEMCORE OPTIMIZER v0.2\r\n\r\n";
-    ss << L"CPU: " << cpuUsage << L"%\r\n";
-    ss << L"RAM: " << m.dwMemoryLoad << L"%\r\n";
-
-    ss << L"RAM total: "
-       << m.ullTotalPhys / (1024 * 1024)
-       << L" MB\r\n";
-
-    ss << L"RAM available: "
-       << m.ullAvailPhys / (1024 * 1024)
-       << L" MB\r\n";
-
-    ss << L"Disk C free: "
-       << (double)freeSpace.QuadPart /
-          (1024.0 * 1024.0 * 1024.0)
-       << L" GB\r\n";
-
-    ss << L"\r\nWindows system monitor active.";
-
-    return ss.str();
+std::wstring FormatBytes(ULONGLONG n) {
+    double v=(double)n; const wchar_t* units[]={L"B",L"MB",L"GB",L"TB"};
+    int u=0; while(v>=1024.0 && u<3){v/=1024.0;++u;}
+    wchar_t b[64]; swprintf_s(b,L"%.1f %s",v,units[u]); return b;
 }
 
 void UpdateDashboard() {
-    cpuUsage = GetCPU();
-
-    if (statsBox) {
-        auto s = GetDashboard();
-        SetWindowTextW(statsBox, s.c_str());
-    }
-}
-
-std::wstring GetBackupPath() {
-    wchar_t path[MAX_PATH]{};
-
-    GetModuleFileNameW(
-        nullptr, path, MAX_PATH
-    );
-
-    fs::path p(path);
-
-    return (p.parent_path() /
-        L"SystemCore-Service-Backup.txt").wstring();
-}
-
-void WriteLog(const std::wstring& message) {
-    if (!logBox) return;
-
-    SetWindowTextW(logBox, message.c_str());
-}
-
-void ShowPage(int page) {
-    ShowPageControls();
-
-    if (page == NAV_DASH) {
-        ShowWindow(statsBox, SW_SHOW);
-        ShowWindow(logBox, SW_SHOW);
-        UpdateDashboard();
-    }
-
-    if (page == NAV_APPS) {
-        ShowWindow(appList, SW_SHOW);
-        ShowWindow(appInfo, SW_SHOW);
-        SetWindowTextW(
-            appInfo,
-            L"Select an application and press Remove.\r\n"
-            L"Removal affects the current Windows user.\r\n"
-            L"Edge is protected from removal."
-        );
-    }
-
-    if (page == NAV_SERVICES) {
-        ShowWindow(serviceList, SW_SHOW);
-        ShowWindow(serviceInfo, SW_SHOW);
-        SetWindowTextW(
-            serviceInfo,
-            L"Only optional Xbox services are listed.\r\n"
-            L"Disabling them may affect Xbox and Game Pass.\r\n"
-            L"Run as administrator to change services."
-        );
-    }
-
-    if (page == NAV_CLEANER) {
-        ShowWindow(cleanInfo, SW_SHOW);
-        ShowWindow(cleanLog, SW_SHOW);
-    }
-}
-
-std::wstring GetServiceState(
-    const wchar_t* name
-) {
-    SC_HANDLE scm = OpenSCManagerW(
-        nullptr, nullptr, SC_MANAGER_CONNECT
-    );
-
-    if (!scm) return L"Access unavailable";
-
-    SC_HANDLE svc = OpenServiceW(
-        scm, name, SERVICE_QUERY_CONFIG
-    );
-
-    if (!svc) {
-        CloseServiceHandle(scm);
-        return L"Not installed";
-    }
-
-    DWORD needed = 0;
-
-    QueryServiceConfigW(
-        svc, nullptr, 0, &needed
-    );
-
-    std::vector<BYTE> buffer(needed);
-
-    auto cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(
-        buffer.data()
-    );
-
-    std::wstring result = L"Unknown";
-
-    if (QueryServiceConfigW(
-        svc, cfg, needed, &needed
-    )) {
-        switch (cfg->dwStartType) {
-        case SERVICE_DISABLED:
-            result = L"Disabled";
-            break;
-
-        case SERVICE_AUTO_START:
-            result = L"Automatic";
-            break;
-
-        case SERVICE_DEMAND_START:
-            result = L"Manual";
-            break;
-
-        case SERVICE_BOOT_START:
-            result = L"Boot";
-            break;
-
-        case SERVICE_SYSTEM_START:
-            result = L"System";
-            break;
+    MEMORYSTATUSEX m{}; m.dwLength=sizeof(m); GlobalMemoryStatusEx(&m);
+    FILETIME idle{},kernel{},user{};
+    if(GetSystemTimes(&idle,&kernel,&user)) {
+        ULARGE_INTEGER i{},k{},u{};
+        i.LowPart=idle.dwLowDateTime; i.HighPart=idle.dwHighDateTime;
+        k.LowPart=kernel.dwLowDateTime; k.HighPart=kernel.dwHighDateTime;
+        u.LowPart=user.dwLowDateTime; u.HighPart=user.dwHighDateTime;
+        if(g_lastKernel || g_lastUser) {
+            ULONGLONG total=(k.QuadPart-g_lastKernel)+(u.QuadPart-g_lastUser);
+            ULONGLONG busy=total-(i.QuadPart-g_lastIdle);
+            if(total) g_cpu=100.0*(double)busy/(double)total;
         }
+        g_lastIdle=i.QuadPart; g_lastKernel=k.QuadPart; g_lastUser=u.QuadPart;
     }
-
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-
-    return result;
+    ULARGE_INTEGER freeB{},totalB{};
+    GetDiskFreeSpaceExW(L"C:\\",&freeB,&totalB,nullptr);
+    wchar_t text[1024];
+    swprintf_s(text,
+      L"SYSTEMCORE  /  WINDOWS MONITOR\r\n\r\n"
+      L"CPU usage          %.1f%%\r\n"
+      L"RAM usage          %u%%\r\n"
+      L"RAM used           %s\r\n"
+      L"RAM available      %s\r\n"
+      L"Disk C: free       %s\r\n"
+      L"Disk C: capacity   %s\r\n\r\n"
+      L"Monitoring refreshes automatically every 2 seconds.",
+      g_cpu,(unsigned)m.dwMemoryLoad,
+      FormatBytes(m.ullTotalPhys-m.ullAvailPhys).c_str(),
+      FormatBytes(m.ullAvailPhys).c_str(),
+      FormatBytes(freeB.QuadPart).c_str(),
+      FormatBytes(totalB.QuadPart).c_str());
+    if(g_stats) SetWindowTextW(g_stats,text);
 }
 
-void RefreshServices() {
-    SendMessageW(serviceList, LB_RESETCONTENT, 0, 0);
-
-    for (const auto& s : services) {
-        std::wstring row =
-            std::wstring(s.name) + L" — " +
-            GetServiceState(s.name);
-
-        SendMessageW(
-            serviceList, LB_ADDSTRING, 0,
-            (LPARAM)row.c_str()
-        );
-    }
-}
-
-bool SaveServiceBackup(
-    const wchar_t* name,
-    DWORD startType
-) {
-    backupPath = GetBackupPath();
-
-    std::wifstream in(backupPath);
-
-    std::wstring line;
-
-    while (std::getline(in, line)) {
-        if (line.find(name) == 0)
-            return true;
-    }
-
-    in.close();
-
-    std::wofstream out(backupPath, std::ios::app);
-
-    if (!out) return false;
-
-    out << name << L"\t" << startType << L"\n";
-
-    return true;
-}
-
-void DisableSelectedService() {
-    int index = (int)SendMessageW(
-        serviceList, LB_GETCURSEL, 0, 0
-    );
-
-    if (index < 0 || index >= 4) {
-        MessageBoxW(
-            mainWindow,
-            L"Select an Xbox service first.",
-            L"SystemCore",
-            MB_OK | MB_ICONINFORMATION
-        );
-        return;
-    }
-
-    const wchar_t* name = services[index].name;
-
-    std::wstring question =
-        L"Disable service: " +
-        std::wstring(name) +
-        L"?\r\n\r\nThis may affect Xbox or Game Pass.";
-
-    if (MessageBoxW(
-        mainWindow,
-        question.c_str(),
-        L"Confirm service change",
-        MB_YESNO | MB_ICONWARNING
-    ) != IDYES)
-        return;
-
-    SC_HANDLE scm = OpenSCManagerW(
-        nullptr, nullptr, SC_MANAGER_CONNECT
-    );
-
-    if (!scm) {
-        MessageBoxW(
-            mainWindow,
-            L"Cannot access Service Control Manager.\r\n"
-            L"Try running SystemCore as administrator.",
-            L"SystemCore",
-            MB_OK | MB_ICONERROR
-        );
-        return;
-    }
-
-    SC_HANDLE svc = OpenServiceW(
-        scm, name,
-        SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG
-    );
-
-    if (!svc) {
-        CloseServiceHandle(scm);
-
-        MessageBoxW(
-            mainWindow,
-            L"Cannot open service. It may not exist, "
-            L"or administrator rights may be required.",
-            L"SystemCore",
-            MB_OK | MB_ICONERROR
-        );
-        return;
-    }
-
-    DWORD needed = 0;
-
-    QueryServiceConfigW(
-        svc, nullptr, 0, &needed
-    );
-
-    std::vector<BYTE> buffer(needed);
-
-    auto cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(
-        buffer.data()
-    );
-
-    bool ok = QueryServiceConfigW(
-        svc, cfg, needed, &needed
-    ) != FALSE;
-
-    DWORD oldType = ok ? cfg->dwStartType : 0;
-
-    if (ok && SaveServiceBackup(name, oldType)) {
-        ok = ChangeServiceConfigW(
-            svc,
-            SERVICE_NO_CHANGE,
-            SERVICE_DISABLED,
-            SERVICE_NO_CHANGE,
-            nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr
-        ) != FALSE;
-    }
-    else {
-        ok = false;
-    }
-
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-
-    if (!ok) {
-        MessageBoxW(
-            mainWindow,
-            L"Could not change service.\r\n"
-            L"Check administrator permissions and backup file.",
-            L"SystemCore",
-            MB_OK | MB_ICONERROR
-        );
-    }
-    else {
-        MessageBoxW(
-            mainWindow,
-            L"Service startup type changed to Disabled.\r\n"
-            L"Original configuration saved for restoration.",
-            L"SystemCore",
-            MB_OK | MB_ICONINFORMATION
-        );
-    }
-
-    RefreshServices();
-}
-
-void RestoreServices() {
-    backupPath = GetBackupPath();
-
-    std::wifstream in(backupPath);
-
-    if (!in) {
-        MessageBoxW(
-            mainWindow,
-            L"No service backup found.",
-            L"SystemCore",
-            MB_OK | MB_ICONINFORMATION
-        );
-        return;
-    }
-
-    if (MessageBoxW(
-        mainWindow,
-        L"Restore all saved Xbox service startup settings?",
-        L"Restore settings",
-        MB_YESNO | MB_ICONWARNING
-    ) != IDYES)
-        return;
-
-    SC_HANDLE scm = OpenSCManagerW(
-        nullptr, nullptr, SC_MANAGER_CONNECT
-    );
-
-    if (!scm) {
-        MessageBoxW(
-            mainWindow,
-            L"Cannot access Service Control Manager. "
-            L"Run as administrator.",
-            L"SystemCore",
-            MB_OK | MB_ICONERROR
-        );
-        return;
-    }
-
-    std::wstring line;
-    int restored = 0;
-
-    while (std::getline(in, line)) {
-        std::wistringstream row(line);
-
-        std::wstring name;
-        DWORD type = SERVICE_DEMAND_START;
-
-        if (!std::getline(row, name, L'\t'))
-            continue;
-
-        row >> type;
-
-        SC_HANDLE svc = OpenServiceW(
-            scm, name.c_str(), SERVICE_CHANGE_CONFIG
-        );
-
-        if (!svc) continue;
-
-        if (ChangeServiceConfigW(
-            svc,
-            SERVICE_NO_CHANGE,
-            type,
-            SERVICE_NO_CHANGE,
-            nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr
-        )) {
-            restored++;
-        }
-
-        CloseServiceHandle(svc);
-    }
-
-    CloseServiceHandle(scm);
-    in.close();
-
-    if (restored > 0) {
-        std::wofstream clear(
-            backupPath, std::ios::trunc
-        );
-    }
-
-    RefreshServices();
-
-    std::wstring result =
-        L"Restored services: " +
-        std::to_wstring(restored);
-
-    MessageBoxW(
-        mainWindow,
-        result.c_str(),
-        L"SystemCore",
-        MB_OK | MB_ICONINFORMATION
-    );
-}
-
-bool StartPackageRemoval(
-    const wchar_t* package
-) {
-    std::wstring command =
-        L"powershell.exe -NoProfile "
-        L"-NonInteractive -ExecutionPolicy Bypass "
-        L"-Command \"Get-AppxPackage -Name '" +
-        std::wstring(package) +
-        L"' | Remove-AppxPackage\"";
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-
-    PROCESS_INFORMATION pi{};
-
-    std::vector<wchar_t> cmd(
-        command.begin(), command.end()
-    );
-    cmd.push_back(L'\0');
-
-    BOOL ok = CreateProcessW(
-        nullptr,
-        cmd.data(),
-        nullptr, nullptr,
-        FALSE,
-        CREATE_NO_WINDOW,
-        nullptr, nullptr,
-        &si, &pi
-    );
-
-    if (!ok) return false;
-
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-
-    return true;
-}
-
-void RemoveSelectedApp() {
-    int index = (int)SendMessageW(
-        appList, LB_GETCURSEL, 0, 0
-    );
-
-    if (index < 0 ||
-        index >= (int)(sizeof(apps) / sizeof(apps[0]))) {
-        MessageBoxW(
-            mainWindow,
-            L"Select an application first.",
-            L"SystemCore",
-            MB_OK | MB_ICONINFORMATION
-        );
-        return;
-    }
-
-    const AppItem& app = apps[index];
-
-    if (app.protectedApp || !app.package[0]) {
-        MessageBoxW(
-            mainWindow,
-            L"Microsoft Edge is protected.\r\n"
-            L"SystemCore will not force-remove it.",
-            L"Protected application",
-            MB_OK | MB_ICONWARNING
-        );
-        return;
-    }
-
-    std::wstring question =
-        L"Remove " + std::wstring(app.name) +
-        L" for the current Windows user?\r\n\r\n" +
-        app.description;
-
-    if (std::wstring(app.package) ==
-        L"Microsoft.WindowsStore") {
-        question +=
-            L"\r\n\r\nWARNING: Removing Microsoft Store "
-            L"affects Store app installation and updates.";
-    }
-
-    question +=
-        L"\r\n\r\nThis operation is not guaranteed "
-        L"to be reversible.";
-
-    if (MessageBoxW(
-        mainWindow,
-        question.c_str(),
-        L"Confirm application removal",
-        MB_YESNO | MB_ICONWARNING
-    ) != IDYES)
-        return;
-
-    if (!StartPackageRemoval(app.package)) {
-        MessageBoxW(
-            mainWindow,
-            L"Could not start PowerShell.",
-            L"SystemCore",
-            MB_OK | MB_ICONERROR
-        );
-        return;
-    }
-
-    std::wstring status =
-        L"Removal command started for: " +
-        std::wstring(app.name) +
-        L"\r\n\r\nThe operation runs for the current user. "
-        L"Check Windows Settings to verify the result.";
-
-    SetWindowTextW(appInfo, status.c_str());
-}
-
-struct CleanResult {
-    unsigned long long scanned = 0;
-    unsigned long long deleted = 0;
-    unsigned int files = 0;
-};
-
-CleanResult CleanTemp(bool remove) {
-    CleanResult result;
-
-    wchar_t temp[MAX_PATH]{};
-
-    if (!GetTempPathW(MAX_PATH, temp))
-        return result;
-
-    std::error_code ec;
-
-    auto cutoff =
-        fs::file_time_type::clock::now()
-        - std::chrono::hours(24 * 7);
-
-    fs::recursive_directory_iterator it(
-        temp,
-        fs::directory_options::skip_permission_denied,
-        ec
-    );
-
-    fs::recursive_directory_iterator end;
-
-    for (; it != end; it.increment(ec)) {
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-
-        if (it->is_symlink(ec)) {
-            it.disable_recursion_pending();
-            ec.clear();
-            continue;
-        }
-
-        if (!it->is_regular_file(ec) || ec) {
-            ec.clear();
-            continue;
-        }
-
-        auto modified = it->last_write_time(ec);
-
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-
-        if (modified >= cutoff)
-            continue;
-
-        auto size = it->file_size(ec);
-
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-
-        result.scanned += size;
-        result.files++;
-
-        if (remove) {
-            auto path = it->path();
-
-            if (fs::remove(path, ec) && !ec)
-                result.deleted += size;
-
-            ec.clear();
-        }
-    }
-
-    return result;
-}
-
-std::wstring MB(unsigned long long bytes) {
-    std::wstringstream ss;
-
-    ss << std::fixed << std::setprecision(2)
-       << (double)bytes / (1024.0 * 1024.0)
-       << L" MB";
-
-    return ss.str();
-}
-
-void ScanTemp() {
-    auto r = CleanTemp(false);
-
-    std::wstring result =
-        L"TEMP DIRECTORY ANALYSIS\r\n\r\n";
-
-    result += L"Files older than 7 days: " +
-        std::to_wstring(r.files) + L"\r\n";
-
-    result += L"Eligible size: " +
-        MB(r.scanned) + L"\r\n\r\n";
-
-    result +=
-        L"Only files in the current user's TEMP folder "
-        L"are considered.";
-
-    SetWindowTextW(cleanLog, result.c_str());
-}
-
-void RunCleanup() {
-    auto before = CleanTemp(false);
-
-    if (!before.scanned) {
-        MessageBoxW(
-            mainWindow,
-            L"No eligible old temporary files found.",
-            L"SystemCore",
-            MB_OK | MB_ICONINFORMATION
-        );
-        return;
-    }
-
-    std::wstring question =
-        L"Eligible files: " +
-        std::to_wstring(before.files) +
-        L"\r\nSize: " + MB(before.scanned) +
-        L"\r\n\r\nDelete these files?";
-
-    if (MessageBoxW(
-        mainWindow,
-        question.c_str(),
-        L"Confirm cleanup",
-        MB_YESNO | MB_ICONWARNING
-    ) != IDYES)
-        return;
-
-    auto after = CleanTemp(true);
-
-    std::wstring report =
-        L"CLEANUP FINISHED\r\n\r\nDeleted: " +
-        MB(after.deleted) +
-        L"\r\nSome files may be locked by Windows.";
-
-    SetWindowTextW(cleanLog, report.c_str());
-}
-
-void InitializeLists() {
-    for (const auto& app : apps) {
-        SendMessageW(
-            appList, LB_ADDSTRING, 0,
-            (LPARAM)app.name
-        );
-    }
-
-    RefreshServices();
-}
-
-void CreateUI() {
-    AddControl(
-        L"STATIC",
-        L"SYSTEMCORE",
-        SS_LEFT,
-        22, 14, 190, 30
-    );
-
-    AddControl(
-        L"BUTTON", L"Dashboard", BS_PUSHBUTTON,
-        20, 58, 140, 36, NAV_DASH
-    );
-
-    AddControl(
-        L"BUTTON", L"Debloat / Apps", BS_PUSHBUTTON,
-        20, 102, 140, 36, NAV_APPS
-    );
-
-    AddControl(
-        L"BUTTON", L"Services", BS_PUSHBUTTON,
-        20, 146, 140, 36, NAV_SERVICES
-    );
-
-    AddControl(
-        L"BUTTON", L"Cleaner", BS_PUSHBUTTON,
-        20, 190, 140, 36, NAV_CLEANER
-    );
-
-    AddPageControl(
-        statsBox = AddControl(
-            L"EDIT", L"",
-            ES_MULTILINE | ES_READONLY |
-            WS_VSCROLL,
-            190, 55, 750, 180
-        )
-    );
-
-    AddPageControl(
-        logBox = AddControl(
-            L"EDIT", L"SystemCore ready.",
-            ES_MULTILINE | ES_READONLY |
-            WS_VSCROLL,
-            190, 255, 750, 330
-        )
-    );
-
-    AddPageControl(
-        AddControl(
-            L"BUTTON", L"Refresh",
-            BS_PUSHBUTTON,
-            190, 205, 140, 35, BTN_REFRESH
-        )
-    );
-
-    AddPageControl(
-        appList = AddControl(
-            L"LISTBOX", L"",
-            LBS_NOTIFY | WS_VSCROLL |
-            WS_BORDER,
-            190, 55, 350, 420
-        )
-    );
-
-    AddPageControl(
-        appInfo = AddControl(
-            L"EDIT", L"",
-            ES_MULTILINE | ES_READONLY |
-            WS_VSCROLL,
-            560, 55, 380, 260
-        )
-    );
-
-    AddPageControl(
-        AddControl(
-            L"BUTTON", L"Remove selected",
-            BS_PUSHBUTTON,
-            560, 335, 180, 38, BTN_REMOVE
-        )
-    );
-
-    AddPageControl(
-        serviceList = AddControl(
-            L"LISTBOX", L"",
-            LBS_NOTIFY | WS_VSCROLL |
-            WS_BORDER,
-            190, 55, 420, 400
-        )
-    );
-
-    AddPageControl(
-        serviceInfo = AddControl(
-            L"EDIT", L"",
-            ES_MULTILINE | ES_READONLY |
-            WS_VSCROLL,
-            630, 55, 310, 220
-        )
-    );
-
-    AddPageControl(
-        AddControl(
-            L"BUTTON", L"Disable selected",
-            BS_PUSHBUTTON,
-            630, 290, 180, 38, BTN_DISABLE
-        )
-    );
-
-    AddPageControl(
-        AddControl(
-            L"BUTTON", L"Restore backups",
-            BS_PUSHBUTTON,
-            630, 340, 180, 38, BTN_RESTORE
-        )
-    );
-
-    AddPageControl(
-        AddControl(
-            L"BUTTON", L"Refresh services",
-            BS_PUSHBUTTON,
-            630, 390, 180, 38, BTN_REFRESH_SERVICES
-        )
-    );
-
-    AddPageControl(
-        cleanInfo = AddControl(
-            L"STATIC",
-            L"Cleaner scans the current user's TEMP folder.\r\n"
-            L"Only files older than 7 days are eligible.",
-            SS_LEFT,
-            190, 55, 700, 75
-        )
-    );
-
-    AddPageControl(
-        AddControl(
-            L"BUTTON", L"Scan TEMP",
-            BS_PUSHBUTTON,
-            190, 150, 150, 38, BTN_SCAN
-        )
-    );
-
-    AddPageControl(
-        AddControl(
-            L"BUTTON", L"Clean TEMP",
-            BS_PUSHBUTTON,
-            355, 150, 150, 38, BTN_CLEAN
-        )
-    );
-
-    AddPageControl(
-        cleanLog = AddControl(
-            L"EDIT", L"",
-            ES_MULTILINE | ES_READONLY |
-            WS_VSCROLL,
-            190, 215, 750, 350
-        )
-    );
-
-    
-void ShowPage(int page) {
-    ShowPageControls();
-
-    auto show = [](int id) {
-        ShowWindow(GetDlgItem(mainWindow, id), SW_SHOW);
+bool IsAllowedService(const std::wstring& n) {
+    static const wchar_t* allowed[] = {
+        L"XblAuthManager", L"XblGameSave", L"XboxNetApiSvc", L"XboxGipSvc"
     };
+    for(auto p:allowed) if(_wcsicmp(n.c_str(),p)==0) return true;
+    return false;
+}
+std::wstring BackupPath() {
+    wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr,p,MAX_PATH);
+    fs::path f(p); return (f.parent_path()/L"SystemCore-Service-Backup.txt").wstring();
+}
+void SaveServiceBackup(const std::wstring& name, DWORD startType) {
+    std::wofstream f(BackupPath(),std::ios::app);
+    if(f) f<<name<<L" "<<startType<<L"\n";
+}
+void LoadServices() {
+    if(!g_list) return;
+    ListView_DeleteAllItems(g_list); g_serviceNames.clear();
+    SC_HANDLE scm=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ENUMERATE_SERVICE);
+    if(!scm){Log(L"Cannot open Service Control Manager. Run as administrator to manage services.");return;}
+    DWORD needed=0,count=0,resume=0;
+    EnumServicesStatusExW(scm,SC_ENUM_PROCESS_INFO,SERVICE_WIN32,SERVICE_STATE_ALL,
+                          nullptr,0,&needed,&count,&resume,nullptr);
+    std::vector<BYTE> buf(needed+4096);
+    if(EnumServicesStatusExW(scm,SC_ENUM_PROCESS_INFO,SERVICE_WIN32,SERVICE_STATE_ALL,
+        buf.data(),(DWORD)buf.size(),&needed,&count,&resume,nullptr)) {
+        auto arr=(ENUM_SERVICE_STATUS_PROCESSW*)buf.data();
+        int row=0;
+        for(DWORD i=0;i<count;i++) {
+            std::wstring name=arr[i].lpServiceName;
+            if(!IsAllowedService(name)) continue;
+            std::wstring state=arr[i].ServiceStatusProcess.dwCurrentState==SERVICE_RUNNING?L"Running":L"Stopped";
+            AddRow(g_list,row++,name,state,L"Optional Xbox component");
+            g_serviceNames.push_back(name);
+        }
+    }
+    CloseServiceHandle(scm);
+    Log(L"Service list refreshed. Only optional Xbox services are shown.");
+}
+void SetSelectedService(bool restore) {
+    int sel=ListView_GetNextItem(g_list,-1,LVNI_SELECTED);
+    if(sel<0 || sel>=(int)g_serviceNames.size()){MessageBoxW(g_main,L"Select a service first.",APP_TITLE,MB_ICONINFORMATION);return;}
+    std::wstring name=g_serviceNames[sel];
+    if(!IsAllowedService(name)){MessageBoxW(g_main,L"This service is protected.",APP_TITLE,MB_ICONWARNING);return;}
+    std::wstring prompt=restore?
+      L"Restore this service to its saved startup setting?":
+      L"Set this optional Xbox service to Disabled? Xbox features, Game Pass or controllers may stop working.";
+    if(MessageBoxW(g_main,prompt.c_str(),APP_TITLE,MB_YESNO|MB_ICONWARNING)!=IDYES)return;
+    SC_HANDLE scm=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT);
+    if(!scm){Log(L"Access denied opening service manager. Try Run as administrator.");return;}
+    SC_HANDLE svc=OpenServiceW(scm,name.c_str(),SERVICE_QUERY_CONFIG|SERVICE_CHANGE_CONFIG);
+    if(!svc){Log(L"Cannot open selected service.");CloseServiceHandle(scm);return;}
+    DWORD start=SERVICE_DEMAND_START,needed=0;
+    QueryServiceConfigW(svc,nullptr,0,&needed);
+    std::vector<BYTE> cfg(needed);
+    auto q=(QUERY_SERVICE_CONFIGW*)cfg.data();
+    if(needed && QueryServiceConfigW(svc,q,needed,&needed)) start=q->dwStartType;
+    if(!restore) {
+        SaveServiceBackup(name,start);
+        if(ChangeServiceConfigW(svc,SERVICE_NO_CHANGE,SERVICE_DISABLED,SERVICE_NO_CHANGE,
+            nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr))
+            Log(name+L" startup type changed to Disabled. Backup saved.");
+        else Log(name+L" could not be changed. Check administrator permissions.");
+    } else {
+        DWORD original=SERVICE_DEMAND_START;
+        std::wifstream f(BackupPath()); std::wstring n; DWORD v;
+        bool found=false;
+        while(f>>n>>v) if(_wcsicmp(n.c_str(),name.c_str())==0){original=v;found=true;}
+        if(!found) Log(L"No backup entry found; using Manual startup as a safe fallback.");
+        if(ChangeServiceConfigW(svc,SERVICE_NO_CHANGE,original,SERVICE_NO_CHANGE,
+            nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr))
+            Log(name+L" startup setting restored.");
+        else Log(name+L" could not be restored.");
+    }
+    CloseServiceHandle(svc); CloseServiceHandle(scm); LoadServices();
+}
 
-    if (page == NAV_DASH) {
-        show(NAV_DASH);
-        ShowWindow(statsBox, SW_SHOW);
-        ShowWindow(logBox, SW_SHOW);
-        show(BTN_REFRESH);
+void LoadInstalledApps() {
+    ListView_DeleteAllItems(g_list);
+    // Native, read-only inventory of conventional uninstall registry entries.
+    const HKEY roots[]={HKEY_LOCAL_MACHINE,HKEY_CURRENT_USER};
+    const wchar_t* paths[]={L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+                            L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"};
+    int row=0;
+    for(HKEY root:roots) for(auto path:paths) {
+        HKEY key{}; if(RegOpenKeyExW(root,path,0,KEY_READ,&key)!=ERROR_SUCCESS)continue;
+        for(DWORD i=0;;++i) {
+            wchar_t sub[256]; DWORD len=256;
+            if(RegEnumKeyExW(key,i,sub,&len,nullptr,nullptr,nullptr,nullptr)!=ERROR_SUCCESS)break;
+            HKEY item{}; if(RegOpenKeyExW(key,sub,0,KEY_READ,&item)!=ERROR_SUCCESS)continue;
+            wchar_t name[512]{}; DWORD type=0,bytes=sizeof(name);
+            if(RegQueryValueExW(item,L"DisplayName",nullptr,&type,(BYTE*)name,&bytes)==ERROR_SUCCESS &&
+               (type==REG_SZ||type==REG_EXPAND_SZ) && name[0]) {
+                AddRow(g_list,row++,name,L"Installed app",L"Use Windows Settings to uninstall");
+            }
+            RegCloseKey(item);
+        }
+        RegCloseKey(key);
+    }
+    Log(L"Read-only installed desktop app inventory loaded.");
+}
+
+bool CleanTempFiles() {
+    wchar_t temp[MAX_PATH]; if(FAILED(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA|CSIDL_FLAG_CREATE,nullptr,SHGFP_TYPE_CURRENT,temp)))return false;
+    fs::path root=fs::path(temp)/L"Temp";
+    if(!fs::exists(root))return true;
+    std::error_code ec; size_t removed=0;
+    auto now=fs::file_time_type::clock::now();
+    for(fs::recursive_directory_iterator it(root,fs::directory_options::skip_permission_denied,ec),end;it!=end;it.increment(ec)) {
+        if(ec){ec.clear();continue;}
+        if(it->is_regular_file(ec)) {
+            auto age=now-it->last_write_time(ec);
+            if(ec){ec.clear();continue;}
+            if(age < std::chrono::hours(24))continue; // leave recent files alone
+            fs::remove(it->path(),ec);
+            if(!ec)++removed; else ec.clear();
+        }
+    }
+    Log(L"Temp cleanup complete. Removed "+std::to_wstring(removed)+L" old files; recent and locked files were skipped.");
+    return true;
+}
+
+void ShowPage(int page) {
+    g_page=page;
+    ShowWindow(g_stats,SW_HIDE); ShowWindow(g_info,SW_HIDE);
+    ShowWindow(g_list,SW_HIDE); ShowWindow(g_log,SW_SHOW);
+    for(HWND h:g_buttons) if(h)ShowWindow(h,SW_HIDE);
+    if(page==0) {
+        ShowWindow(g_stats,SW_SHOW); ShowWindow(g_buttons[0],SW_SHOW);
         UpdateDashboard();
-    }
-
-    if (page == NAV_APPS) {
-        ShowWindow(appList, SW_SHOW);
-        ShowWindow(appInfo, SW_SHOW);
-        show(BTN_REMOVE);
-
-        SetWindowTextW(
-            appInfo,
-            L"Select an application and press Remove.\r\n"
-            L"Removal affects the current Windows user.\r\n"
-            L"Edge is protected."
-        );
-    }
-
-    if (page == NAV_SERVICES) {
-        ShowWindow(serviceList, SW_SHOW);
-        ShowWindow(serviceInfo, SW_SHOW);
-
-        show(BTN_DISABLE);
-        show(BTN_RESTORE);
-        show(BTN_REFRESH_SERVICES);
-
-        RefreshServices();
-    }
-
-    if (page == NAV_CLEANER) {
-        ShowWindow(cleanInfo, SW_SHOW);
-        ShowWindow(cleanLog, SW_SHOW);
-
-        show(BTN_SCAN);
-        show(BTN_CLEAN);
+    } else if(page==1) {
+        ShowWindow(g_list,SW_SHOW); ShowWindow(g_buttons[4],SW_SHOW);
+        ShowWindow(g_info,SW_SHOW); SetWindowTextW(g_info,L"Installed desktop applications (read-only inventory). Windows system apps are not removed here.");
+        LoadInstalledApps();
+    } else if(page==2) {
+        ShowWindow(g_list,SW_SHOW); ShowWindow(g_buttons[5],SW_SHOW); ShowWindow(g_buttons[6],SW_SHOW);
+        ShowWindow(g_info,SW_SHOW); SetWindowTextW(g_info,L"Only optional Xbox services are listed. Changing startup settings can affect Xbox, Game Pass and controller features.");
+        LoadServices();
+    } else {
+        ShowWindow(g_stats,SW_SHOW); ShowWindow(g_buttons[1],SW_SHOW); ShowWindow(g_buttons[2],SW_SHOW);
+        SetWindowTextW(g_stats,L"CLEANER\r\n\r\nScans and cleans only old files in your user Temp folder.\r\nRecent files and files locked by running applications are skipped.\r\nWindows Update, Prefetch and system folders are not touched.");
     }
 }
 
-}
+LRESULT CALLBACK WndProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case WM_CREATE: {
+        g_main=hwnd;
+        g_font=CreateFontW(18,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        g_bold=CreateFontW(20,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        MakeControl(0,L"STATIC",L"SYSTEMCORE",WS_CHILD|WS_VISIBLE,24,18,190,32,0);
+        g_buttons[0]=MakeControl(0,L"BUTTON",L"Refresh dashboard",WS_CHILD|WS_VISIBLE,24,66,170,36,ID_REFRESH);
+        g_buttons[1]=MakeControl(0,L"BUTTON",L"Scan Temp",WS_CHILD,24,66,150,36,ID_SCAN);
+        g_buttons[2]=MakeControl(0,L"BUTTON",L"Clean old Temp files",WS_CHILD,184,66,190,36,ID_CLEAN);
+        g_buttons[4]=MakeControl(0,L"BUTTON",L"Open Apps settings",WS_CHILD,24,66,170,36,ID_OPEN_SETTINGS);
+        g_buttons[5]=MakeControl(0,L"BUTTON",L"Set selected to Disabled",WS_CHILD,24,66,210,36,ID_SERVICE_MANUAL);
+        g_buttons[6]=MakeControl(0,L"BUTTON",L"Restore saved setting",WS_CHILD,244,66,190,36,ID_SERVICE_RESTORE);
 
-LRESULT CALLBACK WindowProc(
-    HWND hwnd,
-    UINT msg,
-    WPARAM wp,
-    LPARAM lp
-) {
-    switch (msg) {
+        MakeControl(0,L"BUTTON",L"Dashboard",WS_CHILD|WS_VISIBLE,24,122,170,38,ID_NAV_DASH);
+        MakeControl(0,L"BUTTON",L"Debloat / Apps",WS_CHILD|WS_VISIBLE,24,168,170,38,ID_NAV_APPS);
+        MakeControl(0,L"BUTTON",L"Services",WS_CHILD|WS_VISIBLE,24,214,170,38,ID_NAV_SERVICES);
+        MakeControl(0,L"BUTTON",L"Cleaner",WS_CHILD|WS_VISIBLE,24,260,170,38,ID_NAV_CLEANER);
 
-    case WM_CREATE:
-        mainWindow = hwnd;
-        CreateUI();
-        SetTimer(hwnd, 1, 1000, nullptr);
-        return 0;
-
-    case WM_TIMER:
-        UpdateDashboard();
-        return 0;
-
+        g_stats=MakeControl(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|ES_MULTILINE|ES_READONLY|WS_VSCROLL,220,66,730,180,ID_STATS);
+        g_info=MakeControl(0,L"STATIC",L"",WS_CHILD,220,66,730,46,ID_INFO);
+        g_list=MakeControl(WS_EX_CLIENTEDGE,WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS,220,126,730,300,ID_LIST);
+        ListView_SetExtendedListViewStyle(g_list,LVS_EX_FULLROWSELECT|LVS_EX_GRIDLINES);
+        AddColumn(g_list,0,L"Name",300); AddColumn(g_list,1,L"Status / Type",150); AddColumn(g_list,2,L"Details",260);
+        g_log=MakeControl(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_READONLY|WS_VSCROLL,220,450,730,150,ID_LOG);
+        Log(L"SystemCore started. No changes have been made to Windows.");
+        ShowPage(0); SetTimer(hwnd,1,2000,nullptr); return 0;
+    }
     case WM_COMMAND:
-        case BTN_REFRESH_SERVICES:
-            RefreshServices();
+        switch(LOWORD(wp)) {
+        case ID_NAV_DASH: ShowPage(0); return 0;
+        case ID_NAV_APPS: ShowPage(1); return 0;
+        case ID_NAV_SERVICES: ShowPage(2); return 0;
+        case ID_NAV_CLEANER: ShowPage(3); return 0;
+        case ID_REFRESH: UpdateDashboard(); Log(L"Dashboard refreshed."); return 0;
+        case ID_SCAN: Log(L"Temp scan is limited to old files in your user Temp folder. Use Clean when ready."); return 0;
+        case ID_CLEAN:
+            if(MessageBoxW(hwnd,L"Delete files older than 24 hours from your user Temp folder? Locked files will be skipped.",APP_TITLE,MB_YESNO|MB_ICONWARNING)==IDYES) CleanTempFiles();
             return 0;
-        switch (LOWORD(wp)) {
-
-        case NAV_DASH:
-        case NAV_APPS:
-        case NAV_SERVICES:
-        case NAV_CLEANER:
-            ShowPage(LOWORD(wp));
-            return 0;
-
-        case BTN_REFRESH:
-            if (IsWindowVisible(serviceList))
-                RefreshServices();
-            else
-                UpdateDashboard();
-            return 0;
-
-        case BTN_REMOVE:
-            RemoveSelectedApp();
-            return 0;
-
-        case BTN_DISABLE:
-            DisableSelectedService();
-            return 0;
-
-        case BTN_RESTORE:
-            RestoreServices();
-            return 0;
-
-        case BTN_SCAN:
-            ScanTemp();
-            return 0;
-
-        case BTN_CLEAN:
-            RunCleanup();
-            return 0;
+        case ID_SERVICE_MANUAL: SetSelectedService(false); return 0;
+        case ID_SERVICE_RESTORE: SetSelectedService(true); return 0;
+        case ID_OPEN_SETTINGS: ShellExecuteW(hwnd,L"open",L"ms-settings:appsfeatures",nullptr,nullptr,SW_SHOWNORMAL); return 0;
         }
         break;
-
-    case WM_DESTROY:
-        KillTimer(hwnd, 1);
-        PostQuitMessage(0);
+    case WM_TIMER: if(wp==1 && g_page==0)UpdateDashboard(); return 0;
+    case WM_SIZE: {
+        int w=LOWORD(lp),h=HIWORD(lp);
+        MoveWindow(g_stats,220,66,w-250,180,TRUE);
+        MoveWindow(g_info,220,66,w-250,48,TRUE);
+        MoveWindow(g_list,220,126,w-250,h-330,TRUE);
+        MoveWindow(g_log,220,h-170,w-250,140,TRUE);
         return 0;
     }
-
-    return DefWindowProcW(
-        hwnd, msg, wp, lp
-    );
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        HDC dc=(HDC)wp; SetTextColor(dc,TEXT); SetBkColor(dc,PANEL);
+        static HBRUSH b=CreateSolidBrush(PANEL); return (LRESULT)b;
+    }
+    case WM_DESTROY: KillTimer(hwnd,1); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
 }
 
-int WINAPI wWinMain(
-    HINSTANCE instance,
-    HINSTANCE,
-    PWSTR,
-    int show
-) {
-    INITCOMMONCONTROLSEX icc{};
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_STANDARD_CLASSES;
-
-    InitCommonControlsEx(&icc);
-
-    WNDCLASSW wc{};
-
-    wc.lpfnWndProc = WindowProc;
-    wc.hInstance = instance;
-    wc.lpszClassName = L"SystemCoreWindow";
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground =
-        (HBRUSH)(COLOR_BTNFACE + 1);
-
-    if (!RegisterClassW(&wc))
-        return 1;
-
-    HWND hwnd = CreateWindowExW(
-        0,
-        wc.lpszClassName,
-        L"SystemCore Optimizer v0.2",
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        1000, 680,
-        nullptr, nullptr, instance, nullptr
-    );
-
-    if (!hwnd)
-        return 1;
-
-    ShowWindow(hwnd, show);
-    UpdateWindow(hwnd);
-
-    MSG msg{};
-
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
+int WINAPI wWinMain(HINSTANCE inst,HINSTANCE, PWSTR,int show) {
+    INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_LISTVIEW_CLASSES}; InitCommonControlsEx(&ic);
+    WNDCLASSEXW wc{sizeof(wc)}; wc.lpfnWndProc=WndProc; wc.hInstance=inst;
+    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hbrBackground=CreateSolidBrush(BG);
+    wc.lpszClassName=L"SystemCoreOptimizerWindow"; wc.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+    RegisterClassExW(&wc);
+    HWND hwnd=CreateWindowExW(0,wc.lpszClassName,APP_TITLE,WS_OVERLAPPEDWINDOW|WS_VISIBLE,
+        CW_USEDEFAULT,CW_USEDEFAULT,1000,700,nullptr,nullptr,inst,nullptr);
+    if(!hwnd)return 1;
+    ShowWindow(hwnd,show); UpdateWindow(hwnd);
+    MSG msg{}; while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
     return (int)msg.wParam;
 }
