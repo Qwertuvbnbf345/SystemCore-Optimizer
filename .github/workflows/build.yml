@@ -1,0 +1,32 @@
+
+name: Build SystemCore Optimizer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          cl /nologo /std:c++17 /EHsc /O2 /DUNICODE /D_UNICODE src\main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build\SystemCoreOptimizer.exe User32.lib Gdi32.lib Psapi.lib
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: SystemCore-Optimizer-Windows
+          path: build/SystemCoreOptimizer.exe
